@@ -1,0 +1,157 @@
+#insta-users		#get username list from .csv
+#insta-dp               #get usernames dp
+
+
+
+#-------------------------------------------------------------------
+
+#insta-users            #get username list from .csv
+insta-users() {
+  local t="" a=()
+  while [ $# -gt 0 ]; do case "$1" in -t) t="$2"; shift;; -h|--help) a=(); break;; *) [ -f "$1" ] && a+=("$1");; esac; shift; done
+  if [ ${#a[@]} -eq 0 ]; then cat <<'EOF'
+insta-users : print unique usernames from Instagram CSV files, sorted A-Z
+
+USAGE
+  insta-users <file> [more files ...] [-t PATTERN]
+
+INPUT
+  file          CSV with a "Username" column (comments, likers, followers, following...)
+  -t PATTERN    only usernames matching PATTERN (glob or regex, case-insensitive)
+
+EXAMPLES
+  insta-users comments.csv              # one file
+  insta-users a.csv b.csv               # many files, merged, no duplicates
+  insta-users *.csv                     # all CSV files in the folder
+  insta-users *                         # all files (non-CSV are skipped)
+  insta-users *.csv -t "*king*"         # name contains "king"
+  insta-users *.csv -t "king*"          # starts with king
+  insta-users *.csv -t "^s"             # regex: starts with s (ignores leading _ or numbers)
+  insta-users *.csv -t "^(s|r)"         # regex: starts with s or r
+  insta-users *.csv > users.txt         # save to a file
+  insta-users *.csv | wc -l             # count unique users
+
+NOTES
+  - No duplicates across all files (Rahul_01 and rahul_01 are the same).
+  - Sorting ignores leading _ . and numbers, so _sachin and 9sachin sort under S.
+  - Output shows the original username.
+EOF
+    return 0
+  fi
+  T="$t" awk -F, 'BEGIN{r=tolower(ENVIRON["T"]);if(r~/[*?]/&&r!~/[\^$()|+\[\\]/&&r!~/\.\*/){gsub(/\./,"\\.",r);gsub(/\*/,".*",r);gsub(/\?/,".",r);r="^"r"$"}}
+  FNR==1{c=0;for(i=1;i<=NF;i++){h=tolower($i);gsub(/[^a-z]/,"",h);if(h=="username"){c=i;break}}if(!c)print "Skipped: " FILENAME>"/dev/stderr";next}
+  c{u=$c;gsub(/[" \r@]/,"",u);if(u=="")next;l=tolower(u);if(l in s)next;s[l]=1;k=l;sub(/^[^a-z]+/,"",k);if(k=="")k=l;if(r==""||l~r||k~r)print k "\t" u}' "${a[@]}" |
+  LC_ALL=C sort -t$'\t' -k1,1 -k2,2 | cut -f2
+}
+
+
+
+
+
+
+
+
+
+
+#insta-dp		#get usernames dp
+_insta_dp1() {
+  local u=$1 p=.dp_pause ua="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+  local r c body url d f
+  [ -s "$u.jpg" ] && return
+  while [ -f "$p" ] && [ "$(date +%s)" -lt "$(cat "$p" 2>/dev/null || echo 0)" ]; do sleep 2; done
+
+  # Try 1: profile API
+  r=$(curl -sL -m 20 -w $'\n%{http_code}' -A "$ua" -H "x-ig-app-id: 936619743392459" \
+      "https://www.instagram.com/api/v1/users/web_profile_info/?username=$u")
+  c=${r##*$'\n'}; body=${r%$'\n'*}
+  if [ "$c" = 429 ]; then
+    echo $(( $(date +%s) + ${IG_PAUSE:-300} )) > "$p"
+    echo "Rate limited (429): all workers pausing ${IG_PAUSE:-300}s" >&2
+  fi
+  url=$(jq -r '.data.user | (.profile_pic_url_hd // .profile_pic_url) // empty' <<<"$body" 2>/dev/null)
+
+  # Try 2: og:image from the profile page (ignore Instagram's generic logo)
+  if [ -z "$url" ]; then
+    url=$(curl -sL -m 20 -A "$ua" "https://www.instagram.com/$u/" |
+          grep -oP 'og:image"\s+content="\K[^"]+' | head -1 | sed 's/&amp;/\&/g')
+    case "$url" in *rsrc.php*|*static.cdninstagram*) url="";; esac
+  fi
+
+  # Try 3: instaloader, if installed
+  if [ -z "$url" ] && command -v instaloader >/dev/null; then
+    d=$(mktemp -d)
+    instaloader --no-posts --no-metadata-json --no-captions --dirname-pattern="$d" "$u" >"$d/log" 2>&1
+    f=$(find "$d" -iname '*profile_pic*' | head -1)
+    [ -n "$f" ] && mv "$f" "$u.jpg" && echo "Saved $u.jpg (instaloader)"
+    [ -s "$u.jpg" ] || [ -z "${IG_DEBUG:-}" ] || tail -n 3 "$d/log" >&2
+    rm -rf "$d"
+    [ -s "$u.jpg" ] && return
+  fi
+
+  if [ -z "$url" ]; then
+    echo "$u" >> dp_failed.txt
+    echo "Failed: $u (api http $c)" >&2
+    [ -n "${IG_DEBUG:-}" ] && printf '%s\n' "${body:0:300}" >&2
+    return 1
+  fi
+
+  curl -sL -m 30 -A "$ua" -o "$u.jpg" "$url"
+  if [ -s "$u.jpg" ] && [ "$(stat -c %s "$u.jpg")" -gt 1000 ]; then
+    echo "Saved $u.jpg"
+  else
+    rm -f "$u.jpg"; echo "$u" >> dp_failed.txt; echo "Failed: $u (download)" >&2
+  fi
+  sleep "0.$((RANDOM % 5 + 2))"
+}
+export -f _insta_dp1
+
+insta-dp() {
+  local a t="" in=()
+  while [ $# -gt 0 ]; do case "$1" in -t) t="$2"; shift;; -h|--help) in=(); break;; *) in+=("$1");; esac; shift; done
+  if [ ${#in[@]} -eq 0 ]; then cat <<'EOF'
+insta-dp : download Instagram profile pictures as <username>.jpg
+
+USAGE
+  insta-dp <username | file> [more ...] [-t PATTERN]
+
+INPUT
+  username      plain or with @   (insta-dp user1 @user2)
+  file          .txt (one username per line) or .csv (uses the "Username" column)
+  -t PATTERN    only usernames matching PATTERN (glob or regex, case-insensitive)
+
+EXAMPLES
+  insta-dp koi_user                 # one profile
+  insta-dp user1 user2 user3        # many profiles
+  insta-dp users.txt                # from a file
+  insta-dp *.csv                    # from many CSV files
+  insta-dp users.txt -t "*king*"    # name contains "king"
+  insta-dp users.txt -t "king*"     # starts with king
+  insta-dp users.txt -t "^s"        # regex: starts with s (ignores leading _ or numbers)
+  insta-dp *.csv -t "^(s|r)"        # regex: starts with s or r
+
+OPTIONS (environment variables)
+  IG_JOBS=4     parallel downloads (default 4, keep it 5 or below)
+  IG_PAUSE=300  seconds all workers pause after a rate limit (429)
+  IG_DEBUG=1    show the HTTP code and response when a download fails
+
+NOTES
+  - Already downloaded <username>.jpg files are skipped, so you can re-run safely.
+  - Failed usernames are saved in dp_failed.txt
+  - Needs: curl, jq   (sudo apt install curl jq)
+EOF
+    return 0
+  fi
+  command -v jq >/dev/null || { echo "Install: sudo apt install curl jq" >&2; return 1; }
+  declare -F _insta_dp1 >/dev/null || { echo "_insta_dp1 is missing. Paste it into ~/.bashrc too." >&2; return 1; }
+  for a in "${in[@]}"; do
+    if [ -f "$a" ]; then
+      awk -F, 'NR==1{for(i=1;i<=NF;i++){h=tolower($i);gsub(/[^a-z]/,"",h);if(h=="username")c=i}}
+        NR==1&&c{next}
+        {u=$(c?c:1);gsub(/[" \r@]/,"",u);gsub(/\357\273\277/,"",u);if(u~/^[A-Za-z0-9._]+$/)print u}' "$a"
+    else printf '%s\n' "${a#@}"; fi
+  done | sort -fu |
+    T="$t" awk 'BEGIN{r=tolower(ENVIRON["T"]);if(r~/[*?]/&&r!~/[\^$()|+\[\\]/&&r!~/\.\*/){gsub(/\./,"\\.",r);gsub(/\*/,".*",r);gsub(/\?/,".",r);r="^"r"$"}}
+      r==""{print;next}{k=tolower($0);s=k;sub(/^[^a-z]+/,"",s);if(k~r||s~r)print}' |
+    while read -r u; do [ -s "$u.jpg" ] || echo "$u"; done |
+    xargs -r -P "${IG_JOBS:-4}" -I{} bash -c '_insta_dp1 "$1"' _ {}
+}
