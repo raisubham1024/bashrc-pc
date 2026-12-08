@@ -16,7 +16,7 @@
 #mvg		Move and go to the directory
 #big		kisi bhee location k folder and unka size kitna hai janney k liyey. #default hidden file ka nhi show krega, '-h' use mai laan hoga for hidden files/folders
 #color		`$(tput setaf 1) Hello world` to yaha prr 1 se lekr 200 tk jo different color use hongey unko show krega
-
+#battery	battery health info
 
 #bashrc-search : Alias/function kis file mein hai, ye batata hai.
 bashrc-search() {
@@ -261,6 +261,40 @@ color() {
     for i in {1..200}; do
         echo "$(tput setaf $i)$i -> Hello world$(tput sgr0)"
     done
+}
+
+
+
+#battery	battery health info
+battery() {
+    local bat info state pct cap note
+    bat=$(upower -e | grep BAT)
+    [ -z "$bat" ] && { echo "No battery found."; return 1; }
+
+    info=$(upower -i "$bat")
+    state=$(echo "$info" | awk '/state:/ {print $2}')
+    pct=$(echo "$info" | awk '/percentage:/ {print $2}')
+    cap=$(echo "$info" | awk '/capacity:/ {gsub("%","",$2); print int($2)}')
+
+    if [ -z "$cap" ]; then
+        echo "Charge : $pct ($state)"
+        echo "Health : not available"
+    else
+        if   [ "$cap" -ge 80 ]; then note="Good"
+        elif [ "$cap" -ge 60 ]; then note="Okay"
+        elif [ "$cap" -ge 50 ]; then note="Weak"
+        else note="Replace soon"
+        fi
+        echo "Charge : $pct ($state)"
+        echo "Health : ${cap}% ($note)"
+    fi
+
+    echo "-------------------"
+    echo "Health ranges:"
+    echo "  80-100%   : Good, battery is healthy"
+    echo "  60-80%    : Okay, a bit old but usable"
+    echo "  50-60%    : Weak, short backup"
+    echo "  Below 50% : Replace soon"
 }
 
 
