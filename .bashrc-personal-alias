@@ -9,6 +9,7 @@ alias btop="btop --utf-force"
 alias bat="batcat"
 
 alias c="clear"
+alias cd="z"
 alias cdb="cd ~/.local/share/bmm"		#bmm location
 
 alias cdy="cd ~/Desktop/testing/youtube"
