@@ -118,6 +118,7 @@
 #|                            |
 #+----------------------------+
 #yt-live-chat				#Youtube-live ki chat extract
+#yt-live-chat-count			#Youtube live chat count
 #yt-analysis				#"yt-live-chat" se niklee -> Uss .txt chat se particulars ki chat extract
 #yt-username				#"yt-live-chat" se niklee -> Uss .txt chat se usernames ki list extract
 
@@ -1838,8 +1839,130 @@ fi
 
 
 #yt-video
+# Progress bar: yt-dlp / ffmpeg ki lines ko padh kar ek hi line update karta hai
+_yt_hms () {
+    local s=$1
+    printf '%dh %02dm %02ds' $(( s / 3600 )) $(( s % 3600 / 60 )) $(( s % 60 ))
+}
+
+_yt_size () {
+    local b=$1
+    printf '%d.%d MB' $(( b / 1048576 )) $(( b % 1048576 * 10 / 1048576 ))
+}
+
+_yt_bar () {   # $1 = percent, khali ho to chalta hua block (total pata nahi)
+    local pct=$1 w=24 i pos out=""
+    pos=$(( SECONDS % (w - 3) ))
+    for (( i = 0; i < w; i++ )); do
+        if [[ -n "$pct" ]]; then
+            (( i < pct * w / 100 )) && out+="█" || out+="░"
+        else
+            (( i >= pos && i < pos + 4 )) && out+="█" || out+="░"
+        fi
+    done
+    printf '[%s]' "$out"
+}
+
+# Ctrl+C ke baad adhoore video + audio ko ek MP4 me jodta hai
+_yt_merge () {   # $1 = download hui files ki list
+    local d src out base n=0 f
+    local -a in=() maps=() done_=() run=()
+    while IFS= read -r d; do
+        src=""
+        if [[ -f "$d.part" ]]; then
+            src="$d.part"
+        elif [[ -f "$d" && "$d" =~ \.f[0-9]+(-[0-9]+)?\.[a-z0-9]+$ ]]; then
+            src="$d"
+        fi
+        [[ -n "$src" && -s "$src" ]] || continue
+        [[ " ${done_[*]} " == *" $d "* ]] && continue
+        in+=(-i "file:$src")
+        maps+=(-map "$n:v?" -map "$n:a?")
+        done_+=("$d")
+        n=$(( n + 1 ))
+    done < "$1"
+    (( n )) || return 0
+
+    base="${done_[0]%.*}"                       # .mp4 / .webm hatao
+    [[ "$base" =~ ^(.*)\.f[0-9]+(-[0-9]+)?$ ]] && base="${BASH_REMATCH[1]}"
+    out="$base.mp4"
+    for (( f = 1; ; f++ )); do
+        [[ -e "$out" ]] || break
+        out="$base ($f).mp4"
+    done
+
+    # setsid: dobara Ctrl+C dabane par bhi merge na ruke
+    command -v setsid >/dev/null 2>&1 && run=(setsid -w)
+    echo "Video aur audio merge ho rahe hain, thoda ruko..."
+    if "${run[@]}" ffmpeg -nostdin -loglevel error "${in[@]}" "${maps[@]}" -c copy -shortest \
+            -movflags +faststart "file:$out" && [[ -s "$out" ]]; then
+        for d in "${done_[@]}"; do
+            rm -f -- "$d" "$d.part" "$d.ytdl" "$d".part-Frag*
+        done
+        rm -f -- "$base.temp.mp4"
+        echo "Saved: $out"
+    else
+        echo "Merge fail hua. Adhoori files delete nahi ki gayi hain." >&2
+        return 1
+    fi
+}
+
+_yt_video_progress () {
+    local line k vc b sp el fr tot td dur pct secs msg bar=0 ftime="" fsize=0 fspeed="" start=$SECONDS
+    local vs="" as="" vb=0 ab=0 vsp=0 asp=0
+
+    while IFS= read -r line; do
+        if [[ "$line" == *"YTP|"* ]]; then
+            IFS='|' read -r vc b sp el fr tot td dur <<< "${line#*YTP|}"
+            [[ $b =~ ^[0-9]+$ ]] || b=0
+            [[ $sp =~ ^[0-9]+$ ]] || sp=0
+            [[ $el =~ ^[0-9]+$ ]] || el=$(( SECONDS - start ))
+            if [[ $td =~ ^[1-9][0-9]*$ && $fr =~ ^[0-9]+$ ]]; then
+                # Live from start: video aur audio saath chalte hain, time = fragments x length
+                if [[ $vc == none ]]; then as=$(( fr * td )); ab=$b; asp=$sp
+                else vs=$(( fr * td )); vb=$b; vsp=$sp; fi
+                secs=${vs:-$as}
+                [[ -n $vs && -n $as ]] && (( as < vs )) && secs=$as
+                msg="$(_yt_bar "") Video: $(_yt_hms "$secs") | $(_yt_size $(( vb + ab ))) | $(( (vsp + asp) / 1024 )) KB/s | Time: $(_yt_hms "$el")"
+            else
+                pct=""
+                [[ $tot =~ ^[1-9][0-9]*$ ]] && pct=$(( b * 100 / tot ))
+                [[ -n $pct ]] && (( pct > 100 )) && pct=100
+                k="Video"; [[ $vc == none ]] && k="Audio"
+                msg="$(_yt_bar "$pct") $k ${pct:-?}%"
+                [[ -n $pct && $dur =~ ^[1-9][0-9]*$ ]] && msg+=" | $(_yt_hms $(( dur * pct / 100 ))) / $(_yt_hms "$dur")"
+                msg+=" | $(_yt_size "$b") | $(( sp / 1024 )) KB/s"
+            fi
+            printf '\r\033[K%s' "$msg"; bar=1
+        elif [[ "$line" =~ ^[a-z0-9_]+= ]]; then
+            # ffmpeg (live, current point se) ki progress
+            case "$line" in
+                out_time=[0-9]*) ftime=${line#*=}; ftime=${ftime%.*} ;;
+                total_size=[0-9]*) fsize=${line#*=} ;;
+                speed=*) fspeed=${line#*=} ;;
+                progress=*)
+                    [[ -n $ftime ]] || continue
+                    local hh mm ss
+                    IFS=: read -r hh mm ss <<< "$ftime"
+                    secs=$(( 10#$hh * 3600 + 10#$mm * 60 + 10#$ss ))
+                    printf '\r\033[K%s Video: %s | %s | speed %s | Time: %s' "$(_yt_bar "")" \
+                        "$(_yt_hms "$secs")" "$(_yt_size "$fsize")" "${fspeed// /}" "$(_yt_hms $(( SECONDS - start )))"
+                    bar=1 ;;
+            esac
+        else
+            if [[ -n "$1" && "$line" == *"[download] Destination: "* ]]; then
+                printf '%s\n' "${line#*Destination: }" >> "$1"
+            fi
+            (( bar )) && { echo; bar=0; }
+            printf '%s\n' "$line"
+        fi
+    done
+    (( bar )) && echo
+    return 0
+}
+
 yt-video () 
-{ 
+( 
     if [[ $# -eq 0 || "$1" == "-h" || "$1" == "--help" ]]; then
         cat <<'EOF'
 Usage: yt-video [options] <input> [input2 ...]
@@ -1847,6 +1970,7 @@ Usage: yt-video [options] <input> [input2 ...]
 Video/playlist ko MP4 me download karta hai (quality tum chuno).
 Fail hone par apne aap 5 alag tareeke try karta hai (alag player client,
 dheeme requests, simple format, region header). Quality na mile to neeche wali.
+Link live video ho to poochta hai: current point se ya starting se.
 
 Options:
   -q, --quality Q    Quality: 1|480, 2|720, 3|1080, 4|best (na do to menu se poochega)
@@ -1874,12 +1998,15 @@ Tips:
   - Naye YouTube ke liye JavaScript runtime (deno ya node) install hona behtar hai
   - Geo-block (country restricted) ke liye VPN ya -x proxy hi asli hal hai
   - Jo file pehle se hai dobara download nahi hoti, Ctrl+C ke baad dobara chalao to resume
+    (live stream me resume bharosemand nahi hai)
 EOF
         return 0
     fi
 
     local quality="" outdir="" folders=0 arg line rc=0 h fmt fmt2 template
     local cookies="" cfile="" proxy="" maxtry=5 i url arch failc=0 okc=0 interrupted=0
+    local live_st="" live_mode="" choice=""
+    local dlist="" flag=""
     local vre='(youtu\.be/|[?&]v=|/shorts/|/live/|/embed/)'
     local -a opts=() urls=() base=() ck=() extra=() failed=()
 
@@ -1987,7 +2114,9 @@ EOF
     base=(--merge-output-format mp4 --concurrent-fragments 5 --no-overwrites --ignore-errors
           --no-warnings --newline --retries 10 --fragment-retries 10 --extractor-retries 5
           --file-access-retries 5 --socket-timeout 30 --retry-sleep 3
-          -o "$template")
+          -o "$template"
+          --progress-template "download:YTP|%(info.vcodec)s|%(progress.downloaded_bytes)d|%(progress.speed)d|%(progress.elapsed)d|%(progress.fragment_index)d|%(progress.total_bytes,progress.total_bytes_estimate)d|%(info.target_duration)d|%(info.duration)d"
+          --downloader-args "ffmpeg:-loglevel error -nostats -progress pipe:1")
 
     trap 'interrupted=1' INT
     echo "Starting download... (quality: ${h:+${h}p, kam ho to neeche wali}${h:-best})"
@@ -1995,9 +2124,43 @@ EOF
     for url in "${urls[@]}"; do
         (( interrupted )) && break
         echo "Processing: $url"
+
+        # Check karo ki link abhi live hai ya nahi (playlist/channel par nahi poochta)
+        live_mode=""
+        live_st=$(yt-dlp "${ck[@]}" --no-warnings --flat-playlist --no-playlist --playlist-items 1 \
+                  --print '%(playlist_id|none)s %(live_status|none)s' -- "$url" 2>/dev/null < /dev/null | head -n 1)
+        (( interrupted )) && break
+
+        if [[ "$live_st" == "none is_live" ]]; then
+            if [[ -t 0 ]]; then
+                while true; do
+                    echo
+                    echo "This video is currently live. Where would you like to start downloading from?"
+                    echo "1) From the current point (only what is streaming from now on)"
+                    echo "2) From the beginning of the stream"
+                    read -r -p "Enter option [1-2] (press Enter for 1): " choice
+                    (( interrupted )) && break
+                    case "${choice:-1}" in
+                        1) live_mode="now"; break ;;
+                        2) live_mode="start"; break ;;
+                        *) echo "Invalid option. Please enter 1 or 2." >&2 ;;
+                    esac
+                done
+                (( interrupted )) && break
+            else
+                live_mode="now"
+                echo "Live video detected. No terminal for input, so downloading from the current point."
+            fi
+        fi
+
         # Archive: retry me jo video ho chuka wo dobara nahi hota, sirf fail wale hote hain
         arch=$(mktemp) || arch=""
         rc=1
+
+        # Live: Ctrl+C par merge karne ke liye file ke naam yahan likhe jate hain
+        dlist=""
+        [[ -n "$live_mode" ]] && dlist=$(mktemp)
+
         for (( i = 0; i < maxtry; i++ )); do
             case $i in
                 0) extra=(-f "$fmt") ;;
@@ -2009,17 +2172,31 @@ EOF
                 4) extra=(-f "$fmt2" --xff US --force-ipv4 \
                           --sleep-requests 2 --sleep-interval 3 --max-sleep-interval 8) ;;
             esac
+            # Live video ke liye alag options
+            case "$live_mode" in
+                now)   extra=(-f "$fmt" --no-playlist --no-live-from-start) ;;
+                start) extra=(-f "$fmt" --no-playlist --live-from-start --concurrent-fragments 1) ;;
+            esac
             (( i > 0 )) && echo "Retry $i/$(( maxtry - 1 )): doosre tareeke se try ho raha hai..."
-            if [[ -n "$arch" ]]; then
-                yt-dlp "${base[@]}" "${ck[@]}" "${extra[@]}" --download-archive "$arch" -- "$url" < /dev/null
-            else
-                yt-dlp "${base[@]}" "${ck[@]}" "${extra[@]}" -- "$url" < /dev/null
-            fi
-            rc=$?
+            [[ -n "$arch" ]] && extra+=(--download-archive "$arch")
+            # Ctrl+C par bar band na ho; flag file me likh lo ki user ne roka hai
+            # (interactive shell me upar wala trap nahi chalta)
+            flag=$(mktemp)
+            yt-dlp "${base[@]}" "${ck[@]}" "${extra[@]}" -- "$url" < /dev/null |
+                ( trap 'echo 1 > "$flag"' INT; _yt_video_progress "$dlist" )
+            rc=${PIPESTATUS[0]}
+            [[ -s "$flag" ]] && interrupted=1
+            rm -f -- "$flag"
+            (( interrupted )) && break
             (( rc == 0 )) && break
             (( interrupted || rc >= 128 )) && { interrupted=1; break; }
         done
         [[ -n "$arch" ]] && rm -f -- "$arch"
+
+        if [[ -n "$dlist" ]]; then
+            (( interrupted )) && _yt_merge "$dlist"
+            rm -f -- "$dlist"
+        fi
         if (( rc == 0 )); then
             okc=$(( okc + 1 ))
         elif (( ! interrupted )); then
@@ -2042,7 +2219,11 @@ EOF
     fi
     (( interrupted )) && return 130
     (( failc == 0 ))
-}
+)
+
+
+
+
 
 
 
@@ -5555,6 +5736,122 @@ EOF
     (( interrupted )) && return 130
     (( failc == 0 ))
 }
+
+
+
+
+
+
+
+
+
+
+#yt-live-chat-count
+yt-live-chat-count ()
+(   # ( ) = subshell, job messages aur temp cheezein bahar nahi aati
+    [[ $# -ne 1 || "$1" == "-h" ]] && { echo "Usage: yt-live-chat-count URL"; exit 1; }
+    set +m
+    url="$1"; max="${ylc_max:-60}"; sample="${ylc_sample:-4}"; pid=""
+    [[ "$max" =~ ^[1-9][0-9]*$ && "$sample" =~ ^[1-9][0-9]*$ ]] || { echo "Error: ylc_max / ylc_sample number hone chahiye" >&2; exit 1; }
+    command -v yt-dlp >/dev/null 2>&1 || { echo "Error: yt-dlp install nahi hai" >&2; exit 1; }
+    re='liveChat(TextMessage|PaidMessage|PaidSticker|MembershipItem)Renderer'
+
+    # 1) chalu session ka count: bina internet, turant
+    if [[ "$url" =~ (youtu\.be/|v=|/live/|/shorts/)([A-Za-z0-9_-]{11}) ]]; then
+        for meta in "${TMPDIR:-/tmp}"/tmp.*/w.*/meta; do
+            [[ -f "$meta" ]] && grep -q -- $'\t'"${BASH_REMATCH[2]}"'$' "$meta" || continue
+            echo "Tumhare chalu session me abhi tak: $(cat "${meta%meta}"chat.live_chat.json* 2>/dev/null | grep -cE "$re") messages"
+        done
+    fi
+
+    tmp=$(mktemp -d) || exit 1
+    trap '[[ -n "$pid" ]] && kill "$pid" 2>/dev/null; rm -rf -- "$tmp"' EXIT
+    trap 'exit 130' INT TERM
+    now () { date +%s%3N; }
+    lastoff () { grep -oE '"videoOffsetTimeMsec": *"[0-9]+' "$file" | tail -1 | grep -oE '[0-9]+$'; }
+
+    # 2) ek hi yt-dlp call: info + chat. Pehle tez tareeka, chat na mile to normal
+    for fast in 1 0; do
+        extra=()
+        (( fast )) && extra=(--extractor-args 'youtube:skip=hls,dash,translated_subs;player_skip=js')
+        rm -f -- "$tmp"/c.* "$tmp/info"
+        t0=$(now)
+        yt-dlp --no-warnings --ignore-no-formats-error --skip-download --no-playlist "${extra[@]}" \
+            --print-to-file '%(live_status)s %(duration|0)s %(release_timestamp|0)s' "$tmp/info" \
+            --write-subs --sub-langs live_chat -o "$tmp/c" -- "$url" >/dev/null 2>"$tmp/err" &
+        pid=$!
+
+        file=""; tf=0; off0=0; st=""; done_all=1
+        while kill -0 "$pid" 2>/dev/null; do
+            sleep 0.3
+            t=$(now)
+            if [[ -z "$file" ]]; then
+                for f in "$tmp"/c.live_chat.json{.part,}; do
+                    [[ -s "$f" ]] && { file="$f"; tf=$t; off0=$(lastoff); break; }
+                done
+            elif [[ ! -f "$file" ]]; then
+                file="$tmp/c.live_chat.json"      # download poora ho gaya
+            fi
+            # info file thodi der se banti hai, banne par hi padho
+            [[ -s "$tmp/info" ]] && read -r st _ < "$tmp/info"
+            if [[ -n "$file" ]] && { { [[ "$st" == is_live ]] && (( t - tf >= 1000 )); } || (( t - tf >= sample * 1000 )); }; then
+                done_all=0; break
+            fi
+            (( t - t0 >= max * 1000 )) && { done_all=0; break; }
+        done
+        if (( done_all )); then wait "$pid"; rc=$?; else kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rc=0; fi
+        pid=""
+        t=$(now)
+
+        file=""
+        for f in "$tmp"/c.live_chat.json{,.part}; do [[ -s "$f" ]] && { file="$f"; break; }; done
+        [[ -n "$file" ]] && break
+        grep -q 'is_upcoming' "$tmp/info" 2>/dev/null && break
+    done
+
+    st=""; dur=0; start=0
+    [[ -s "$tmp/info" ]] && read -r st dur start < "$tmp/info"
+    # info nahi bani to status alag se poochho
+    [[ -z "$st" ]] && read -r st dur start < <(yt-dlp --no-warnings --ignore-no-formats-error --skip-download \
+        --no-playlist --print '%(live_status)s %(duration|0)s %(release_timestamp|0)s' -- "$url" 2>/dev/null)
+    [[ "$start" =~ ^[0-9]+$ ]] || start=0
+    [[ "$dur" =~ ^[0-9]+(\.[0-9]+)?$ ]] || dur=0
+    [[ "$st" == is_upcoming ]] && { echo "Stream abhi shuru nahi hui"; exit 0; }
+    if [[ -z "$file" ]]; then
+        echo "Chat nahi mili: chat replay band ho sakta hai, ya network slow hai (ylc_max=120 try karo)" >&2
+        grep -m1 'ERROR' "$tmp/err" >&2
+        exit 1
+    fi
+    cnt=$(grep -cE "$re" "$file")
+
+    if [[ "$st" == is_live ]]; then
+        read -r first last < <(grep -oE '"timestampUsec": *"[0-9]+' "$file" | grep -oE '[0-9]+$' \
+            | sort -n | sed -n '1p;$p' | tr '\n' ' '; echo)
+        if [[ -n "$last" ]] && (( start > 0 && last - first >= 1000000 )); then
+            echo "Live: shuru se ab tak lagbhag $(( cnt * (t / 1000 - start) / ((last - first) / 1000000) )) messages (mota andaaza)"
+        else
+            echo "Live: andaaza lagane layak data nahi mila"
+        fi
+        echo "Download time live khatam hone ke baad pata chalega"
+    elif (( done_all )); then
+        (( rc == 0 )) && echo "Total chat: $cnt messages (exact, $(( (t - t0) / 1000 ))s me)" \
+                      || echo "Download fail hua, $cnt messages tak mile"
+    else
+        off=$(lastoff); off=${off:-0}; dur=${dur%.*}
+        if (( off > ${off0:-0} && dur > 0 && t > tf )); then
+            echo "Total chat: lagbhag $(( cnt * dur * 1000 / off )) messages"
+            secs=$(( (tf - t0 + (dur * 1000 - ${off0:-0}) * (t - tf) / (off - ${off0:-0})) / 1000 ))
+            echo "Download time: lagbhag $(( secs / 60 )) min $(( secs % 60 )) sec"
+        else
+            echo "$cnt messages mile, andaaza nahi lag paya. ylc_sample=15 se try karo"
+        fi
+    fi
+)
+
+
+
+
+
 
 
 
